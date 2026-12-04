@@ -271,25 +271,47 @@ void DICETcatProtocol::InitialClockWrite(const std::shared_ptr<InitialClockPrepa
 }
 
 void DICETcatProtocol::InitialClockPoll(const std::shared_ptr<InitialClockPreparation>& state) {
+    // Both waits after the CLOCK_SELECT write are advisory, as in the TCAT
+    // driver (PaeFireStudio RestartStreaming 0xd8e2): it waits up to 150 ms
+    // for CLOCK_ACCEPTED and up to 1 s for lock, keeps waiting through a
+    // failed STATUS read, logs a timeout and creates the streams anyway. Only
+    // a failed write stops it. Stream start keeps its own lock gate.
     // Events arriving during a GLOBAL read overtake its snapshot: consume
     // them, but require another read before accepting that older locked state.
     state->notifications |= notifications_.Consume();
     diceReader_.ReadGlobalStateFull(sections_, [this, state](IOReturn status, GlobalState global) {
         if (!state->active.load(std::memory_order_acquire)) return;
         if (!InitialClockCurrent(state)) return;
-        if (status != kIOReturnSuccess) { FinishInitialClock(state, status); return; }
+        const uint64_t now = preparationScheduler_->NowNs();
+        const bool expired = now - state->startedNs >= 3'000'000'000ULL;
+        if (status != kIOReturnSuccess) {
+            // A bus reset or a cancellation ends this preparation; the new
+            // generation prepares again.
+            if (status == kIOReturnOffline || status == kIOReturnAborted) {
+                FinishInitialClock(state, status); return;
+            }
+            if (expired) {
+                ASFW_LOG(DICE, "[DiceInit] clock unconfirmed guid=%016llx: GLOBAL read kr=0x%x at deadline; "
+                         "continuing", guid_, status);
+                FinishInitialClock(state, kIOReturnSuccess); return;
+            }
+            ScheduleInitialClockPoll(state, 10, false);
+            return;
+        }
         const uint32_t late = notifications_.Consume();
         // GLOBAL can retain flags from before this write. Only newly set
         // register bits or fresh mailbox writes belong to this transition.
         state->notifications |= (global.notification & ~state->priorGlobalNotifications) | late;
-        const uint64_t now = preparationScheduler_->NowNs();
         const bool atTarget = global.clockSelect == state->clock.clockSelect &&
             NominalRateHz(global.status) == state->clock.sampleRateHz &&
             global.sampleRate == state->clock.sampleRateHz;
         const bool ready = atTarget &&
             (!runtimePolicy_.requireSourceLockBeforeStreamEnable || IsSourceLocked(global.status));
         if (!state->accepted && ((state->notifications & Notify::kClockAccepted) ||
-                                (now - state->startedNs >= 150'000'000ULL && ready))) {
+                                now - state->startedNs >= 150'000'000ULL)) {
+            if (!(state->notifications & Notify::kClockAccepted)) {
+                ASFW_LOG(DICE, "[DiceInit] no CLOCK_ACCEPTED within 150 ms guid=%016llx; continuing", guid_);
+            }
             state->accepted = true;
             state->acceptedNs = now;
         }
@@ -300,9 +322,11 @@ void DICETcatProtocol::InitialClockPoll(const std::shared_ptr<InitialClockPrepar
             !(late & (Notify::kLockChange | Notify::kRxConfigChange | Notify::kTxConfigChange))) {
             FinishInitialClock(state, kIOReturnSuccess); return;
         }
-        if ((!state->accepted && now - state->startedNs >= 150'000'000ULL) ||
-            now - state->startedNs >= 3'000'000'000ULL) {
-            FinishInitialClock(state, kIOReturnTimeout); return;
+        if (expired) {
+            ASFW_LOG(DICE, "[DiceInit] clock unconfirmed guid=%016llx: select=0x%08x status=0x%08x "
+                     "rate=%u notify=0x%x; continuing", guid_, global.clockSelect, global.status,
+                     global.sampleRate, state->notifications);
+            FinishInitialClock(state, kIOReturnSuccess); return;
         }
         ScheduleInitialClockPoll(state, 10, false);
     });
@@ -468,9 +492,16 @@ void DICETcatProtocol::ReadRateObservation(
                 if (stable && locked) {
                     const auto measured = DiceObservedRateFormation(caps,
                         runtimePolicy_.exposeDeviceToHostToCoreAudio);
+                    // Learn a rate never seen, or read the layout of a
+                    // provisional one now that the clock is locked at it.
                     const auto known = RateFormations();
-                    if (measured && (!known || std::ranges::find(*known, measured->sampleRateHz,
-                        &Runtime::RateFormation::sampleRateHz) == known->end()))
+                    const bool unmeasured = [&] {
+                        if (!known) return true;
+                        const auto existing = std::ranges::find(*known, caps.sampleRateHz,
+                            &Runtime::RateFormation::sampleRateHz);
+                        return existing == known->end() || existing->layoutProvisional;
+                    }();
+                    if (measured && unmeasured)
                         PublishRateFormations(std::make_shared<const std::vector<Runtime::RateFormation>>(
                             std::vector<Runtime::RateFormation>{*measured}));
                 }
@@ -614,6 +645,92 @@ void DICETcatProtocol::WriteStartupMixerCells(const ExtensionSections& ext) {
     }
     ASFW_LOG(DICE, "Startup mixer: wrote %u of %u coefficients", written,
              runtimePolicy_.startupMixerCellCount);
+}
+
+// --- Firmware monitor cells ---------------------------------------------------
+//
+// The firmware does not put these back while the device stays powered (watched
+// for 70 s) but restores all of them on the next power-on, which builds a new
+// protocol instance; so this runs once per instance.
+//
+// A write that reports success is not proof the cell is clear, the same way a
+// router commit is not proof the table is there: read them back and retry the
+// set once. A leak that survives both passes is logged and left, because a loop
+// here would fight the firmware on every bring-up.
+void DICETcatProtocol::ClearFirmwareMonitorCells() {
+    const uint16_t* cells = runtimePolicy_.postStartMixerZeros;
+    const uint32_t count = runtimePolicy_.postStartMixerZeroCount;
+    if (cells == nullptr || count == 0 || firmwareMonitorCellsCleared_) {
+        return;
+    }
+    const auto ext = deviceIo_.ReadExtensionSections();
+    if (!ext) {
+        ASFW_LOG(DICE, "Monitor cells: extension sections unreadable (0x%08x)", ext.error());
+        return;
+    }
+    const uint32_t mixerBase = ASFW::Audio::DICE::ExtensionAbsoluteOffset(ext->mixer);
+    if (mixerBase == kDICEExtensionOffset) {
+        return;
+    }
+
+    for (uint32_t attempt = 0; attempt < 2U; ++attempt) {
+        // Coefficients start one quadlet past the section base.
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!deviceIo_.WriteQuad(mixerBase + 4U + cells[i] * 4U, 0U)) {
+                ASFW_LOG(DICE, "Monitor-cell clear %u failed", cells[i]);
+            }
+        }
+        uint32_t stillSet = 0;
+        uint32_t unread = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto gain = deviceIo_.ReadQuad(mixerBase + 4U + cells[i] * 4U);
+            if (!gain) {
+                ++unread;
+            } else if ((*gain & 0xFFFFU) != 0) {
+                ++stillSet;
+            }
+        }
+        if (stillSet == 0 && unread == 0) {
+            ASFW_LOG(DICE, "Monitor cells cleared: %u of %u", count, count);
+            firmwareMonitorCellsCleared_ = true;
+            return;
+        }
+        ASFW_LOG(DICE, "Monitor cells: %u still set, %u unread (of %u)%{public}s",
+                 stillSet, unread, count, attempt == 0U ? "; retrying once" : "; leaving them");
+    }
+}
+
+// --- Front-panel LED ----------------------------------------------------------
+//
+// The Mbox Pro powers up with UILEDState (application section +0x14) already
+// holding its value - 0x121, the speaker LED on green - but the LED stays dark
+// until a host writes the register. Writing the very value it holds back lights
+// it, without choosing a speaker set on the user's behalf. Once per instance,
+// like the monitor cells: the firmware keeps it lit until the next power-on.
+void DICETcatProtocol::RewriteFrontPanelLed() {
+    const uint32_t offset = runtimePolicy_.frontPanelLedRewriteOffset;
+    if (offset == 0 || frontPanelLedRewritten_) {
+        return;
+    }
+    const auto ext = deviceIo_.ReadExtensionSections();
+    if (!ext) {
+        return;
+    }
+    const uint32_t appBase = ASFW::Audio::DICE::ExtensionAbsoluteOffset(ext->application);
+    if (appBase == kDICEExtensionOffset) {
+        return;
+    }
+    const auto value = deviceIo_.ReadQuad(appBase + offset);
+    if (!value) {
+        ASFW_LOG(DICE, "Front-panel LED: read failed (0x%08x)", value.error());
+        return;
+    }
+    if (!deviceIo_.WriteQuad(appBase + offset, *value)) {
+        ASFW_LOG(DICE, "Front-panel LED: write failed (value=0x%08x)", *value);
+        return;
+    }
+    frontPanelLedRewritten_ = true;
+    ASFW_LOG(DICE, "Front-panel LED rewritten (value=0x%08x)", *value);
 }
 
 void DICETcatProtocol::BeforeClockSelectWrite(DiceDeviceIo& io) noexcept {
@@ -815,6 +932,10 @@ std::expected<DuplexConfirmResult, IOReturn> DICETcatProtocol::Confirm() {
     const auto result = driver_->Confirm();
     if (result) {
         CacheRuntimeCaps(result->runtimeCaps);
+        // The device has its clock and the stream is confirmed: the earliest
+        // moment its own monitor matrix is safe to clear.
+        ClearFirmwareMonitorCells();
+        RewriteFrontPanelLed();
     }
     return result;
 }
@@ -1051,10 +1172,18 @@ void DICETcatProtocol::EnsureRuntimeCapsLoaded(VoidCallback callback) {
                                         // locked at 88.2 kHz with its 48 kHz layout
                                         // (2026-10-08) used to overwrite the EAP 2x entry
                                         // with 16 inputs, and every 2x switch rolled back.
-                                        formats = SelectPublishedFormats(status == kIOReturnSuccess,
-                                                                         formats, caps);
+                                        const bool eapRead = status == kIOReturnSuccess;
+                                        ASFW_LOG(DICE, "DICETcatProtocol: rate formats from %{public}s "
+                                                 "(EAP read 0x%x (%{public}s)) rate=%u caps=0x%02x",
+                                                 eapRead ? "EAP" : "stream registers", status,
+                                                 ASFW::Logging::IOReturnName(status), caps.sampleRateHz,
+                                                 caps.deviceRateMask);
+                                        formats = SelectPublishedFormats(eapRead, formats, caps);
                                         auto formations = DiceFormations(caps.deviceRateMask, formats,
                                             runtimePolicy_.exposeDeviceToHostToCoreAudio);
+                                        if (!eapRead)
+                                            formations = WithProvisionalRates(caps.deviceRateMask,
+                                                std::move(formations), caps.sampleRateHz);
                                         PublishRateFormations(
                                             std::make_shared<const std::vector<Runtime::RateFormation>>(
                                                 std::move(formations)));

@@ -204,7 +204,65 @@ TEST(FetchAgentTests, OrbTimeoutFailsCommandWhenNoStatusArrives) {
     EXPECT_EQ(0, completions);
     rig.scheduler.Advance(2 * kMs);                  // cross the 500 ms deadline
     EXPECT_EQ(1, completions);
+    EXPECT_EQ(kIOReturnTimeout, lastTransport);      // the target had the ORB
+}
+
+// The ORB timer runs from the ORB_POINTER write's issue (#139). An expiry before
+// the target acknowledged that write is a delivery failure, not the target
+// leaving the ORB unanswered: -1, as for a failed write.
+TEST(FetchAgentTests, OrbTimeoutWithPointerWriteInFlightIsNotATargetTimeout) {
+    Rig rig;
+    FetchAgent agent(rig.bus, rig.bus, rig.scheduler);
+    agent.Bind(rig.Binding());
+
+    SBP2CommandORB orb(rig.addressManager, reinterpret_cast<void*>(0x5), 16);
+    orb.SetFlags(SBP2CommandORB::kNotify | SBP2CommandORB::kNormalORB);
+    orb.SetTimeout(500);
+    int completions = 0;
+    int lastTransport = 0;
+    orb.SetCompletionCallback([&](int transport, uint8_t /*sbp*/) {
+        ++completions;
+        lastTransport = transport;
+    });
+
+    ASSERT_TRUE(agent.Submit(&orb));
+    ASSERT_EQ(1u, rig.bus.PendingWriteCount());      // ORB_POINTER write never completes
+    rig.scheduler.Advance(501 * kMs);
+    EXPECT_EQ(1, completions);
     EXPECT_EQ(-1, lastTransport);
+}
+
+// A target that refuses the ORB_POINTER write (error response) is retried 1 s
+// apart, so a short ORB timer expires during the retry backoff, long before the
+// retries run out. HW (2026-11-07, stale reconnect): every write refused with
+// hardware_error, each command ended by the ORB timer.
+TEST(FetchAgentTests, OrbTimeoutDuringPointerWriteRetryIsNotATargetTimeout) {
+    Rig rig;
+    FetchAgent agent(rig.bus, rig.bus, rig.scheduler);
+    agent.Bind(rig.Binding());
+
+    SBP2CommandORB orb(rig.addressManager, reinterpret_cast<void*>(0x6), 16);
+    orb.SetFlags(SBP2CommandORB::kNotify | SBP2CommandORB::kNormalORB);
+    orb.SetTimeout(500);
+    int completions = 0;
+    int lastTransport = 0;
+    orb.SetCompletionCallback([&](int transport, uint8_t /*sbp*/) {
+        ++completions;
+        lastTransport = transport;
+    });
+
+    ASSERT_TRUE(agent.Submit(&orb));
+    ASSERT_TRUE(rig.bus.CompleteNextWrite(AsyncStatus::kHardwareError));   // retry in 1 s
+    EXPECT_EQ(0, completions);
+    rig.scheduler.Advance(501 * kMs);
+    EXPECT_EQ(1, completions);
+    EXPECT_EQ(-1, lastTransport);
+
+    // The abandoned retry does not write the ORB_POINTER again.
+    const auto writesAfterTimeout = rig.bus.WriteCount();
+    rig.scheduler.Advance(1'000 * kMs);
+    EXPECT_EQ(writesAfterTimeout, rig.bus.WriteCount());
+    EXPECT_EQ(1, completions);
 }
 
 // Status can be processed before the fetch-agent write's own completion when the
@@ -263,3 +321,24 @@ TEST(FetchAgentTests, WriteRetryExhaustionFailsOrbAndResetsAgent) {
 }
 
 } // namespace
+
+TEST(FetchAgentTests, MaxPayloadRoundsDownAndRespectsLinkSpeed) {
+    for (const auto speed : {ASFW::FW::FwSpeed::S100, ASFW::FW::FwSpeed::S200,
+                             ASFW::FW::FwSpeed::S400, ASFW::FW::FwSpeed::S800}) {
+        Rig rig;
+        rig.bus.SetDefaultSpeed(speed);
+        FetchAgent agent(rig.bus, rig.bus, rig.scheduler);
+        auto binding = rig.Binding();
+        binding.maxPayloadSize = 3000;
+        agent.Bind(binding);
+        SBP2CommandORB orb(rig.addressManager, nullptr, 16);
+        ASSERT_TRUE(agent.Submit(&orb));
+        const auto address = orb.GetORBAddress();
+        uint32_t options = 0;
+        ASSERT_EQ(ASFW::Async::ResponseCode::Complete, rig.addressManager.ReadQuadlet(
+            (uint64_t{address.addressHi} << 32 | address.addressLo) + offsetof(Wire::NormalORB, options), &options));
+        const uint32_t payloadLog = (OSSwapBigToHostInt32(options) >> 20) & 0xFu;
+        EXPECT_EQ(std::min(7u + static_cast<unsigned>(speed), 9u), payloadLog);
+        agent.Clear(true);
+    }
+}

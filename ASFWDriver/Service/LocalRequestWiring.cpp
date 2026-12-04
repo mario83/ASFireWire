@@ -19,10 +19,12 @@
 #include "../Bus/IRM/LocalIRMResourceCSRHandler.hpp"
 #include "../Controller/ControllerCore.hpp"
 #include "../Hardware/IEEE1394.hpp"
+#include "../Hardware/OHCIConstants.hpp"
 #include "../Logging/Logging.hpp"
 #include "../Protocols/AVC/FCPResponseRouter.hpp"
 #include "../Audio/Protocols/DICE/Core/DiceNotificationRouter.hpp"
 #include "../Audio/Protocols/DICE/Core/DICETypes.hpp"
+#include "../Audio/Protocols/Digi00x/Digi00xMessages.hpp"
 #include "../Audio/Protocols/Fireworks/EfcResponseMailbox.hpp"
 #include "../Audio/Protocols/MOTU/MotuNotificationMailbox.hpp"
 #include "../Protocols/Ports/FireWireRxPort.hpp"
@@ -190,6 +192,15 @@ public:
     }
 };
 
+// --- Digi 002 / 003: device messages (one host quadlet for every unit) ---------
+class Digi00xLocalHandler final : public ILocalAddressHandler {
+public:
+    [[nodiscard]] const char* Name() const noexcept override { return "Digi00x"; }
+    [[nodiscard]] LocalRequestResult HandleLocalRequest(const LocalRequestContext& ctx) override {
+        return ASFW::Audio::Digi00x::Messages::Handle(ctx);
+    }
+};
+
 // --- Fireworks: EFC response window (device -> host block writes) --------------
 // A Fireworks unit answers every EFC command by block-writing the response frame
 // to 0xECC0'8000'0000 in the host's address space (Linux fireworks_transaction.c
@@ -224,6 +235,8 @@ public:
 };
 
 // --- SBP-2: dynamically allocated device address ranges ------------------------
+constexpr uint64_t kPhysicalResponseLimit = uint64_t{ASFW::Driver::kPhysicalUpperBound} << 16;
+
 class Sbp2LocalHandler final : public ILocalAddressHandler {
 public:
     explicit Sbp2LocalHandler(ASFW::Protocols::SBP2::AddressSpaceManager* mgr) noexcept
@@ -233,6 +246,14 @@ public:
     [[nodiscard]] LocalRequestResult HandleLocalRequest(const LocalRequestContext& ctx) override {
         if (mgr_ == nullptr) {
             return LocalRequestResult::NotMine();
+        }
+        // Below PhysicalUpperBound the OHCI serves admitted nodes by DMA; a
+        // request that still reaches software came from a node without the
+        // filter bit or with a transaction type the physical unit does not
+        // take. Linux answers those with TYPE_ERROR (core-transaction.c
+        // handle_low_memory); so do we, instead of serving them from here.
+        if (ctx.destOffset < kPhysicalResponseLimit) {
+            return LocalRequestResult{.claimed = true, .rcode = ResponseCode::TypeError};
         }
         switch (ctx.tCode) {
         case AReq::kTcodeWriteQuad:
@@ -337,6 +358,7 @@ void WireLocalRequestDispatch(::ServiceContext& ctx) {
     dispatch->AddHandler(std::make_unique<DiceLocalHandler>(d.diceNotifications.get()));
     dispatch->AddHandler(std::make_unique<FireworksEfcLocalHandler>());
     dispatch->AddHandler(std::make_unique<MotuLocalHandler>());
+    dispatch->AddHandler(std::make_unique<Digi00xLocalHandler>());
     if (d.sbp2AddressSpaceManager) {
         dispatch->AddHandler(std::make_unique<Sbp2LocalHandler>(d.sbp2AddressSpaceManager.get()));
     }
@@ -345,7 +367,7 @@ void WireLocalRequestDispatch(::ServiceContext& ctx) {
     d.localRequestDispatch = dispatch;
 
     ASFW_LOG(Controller,
-             "✅ LocalRequestDispatch wired: %zu handlers (IRMResourceCSR/CSR/FCP/DICE/MOTU/SBP2), tCodes 0x0/0x1/0x4/0x5/0x9",
+             "✅ LocalRequestDispatch wired: %zu handlers (IRMResourceCSR/CSR/FCP/DICE/EFC/MOTU/Digi00x/SBP2), tCodes 0x0/0x1/0x4/0x5/0x9",
              dispatch->HandlerCount());
 }
 

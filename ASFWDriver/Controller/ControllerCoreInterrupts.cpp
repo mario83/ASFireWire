@@ -60,9 +60,16 @@ IsochContextEvents ControllerCore::HandleInterrupt(const InterruptSnapshot& snap
     HandleFaultInterrupts(events);
     NotifyBusResetCoordinator(events, snapshot.timestamp);
     if ((events & IntEventBits::kBusReset) != 0U) {
+        // Node numbers are reassigned by the reset; no node stays admitted to
+        // physical DMA until its session re-enables it for the new generation.
+        hw.ClearPhysicalRequestFilters();
         auto access = hw.TryBeginAccess();
         if (!access) return {};
-        const uint32_t generation = access.Read(Register32::kSelfIDGeneration);
+        // SelfIDCount.selfIDGeneration already holds the new generation at the
+        // busReset edge (OHCI 1.2 Table 11-2); 0x06C is reserved.
+        const uint32_t generation =
+            (access.Read(Register32::kSelfIDCount) & SelfIDCountBits::kGenerationMask) >>
+            SelfIDCountBits::kGenerationShift;
         // A reset edge is a hard liveness boundary: no higher layer may retain
         // the old (generation,node) address while Self-ID and ROM discovery are
         // in flight. This matches the legacy IOFireWireFamily policy of
@@ -84,6 +91,9 @@ IsochContextEvents ControllerCore::HandleInterrupt(const InterruptSnapshot& snap
         }
         if (deps_.cmpClient) {
             deps_.cmpClient->InvalidateAllLeasesForBusReset();
+        }
+        if (deps_.romStore) {
+            deps_.romStore->SuspendAll(Discovery::Generation{generation});
         }
         if (deps_.avcDiscovery) {
             deps_.avcDiscovery->OnBusReset(generation);
@@ -119,6 +129,22 @@ IsochContextEvents ControllerCore::HandleInterrupt(const InterruptSnapshot& snap
             deps_.sbp2SessionRegistry->OnBusReset(static_cast<uint16_t>(generation));
         }
     }
+    // Acknowledge before servicing the rings, as Linux does (ohci.c:2223-2235).
+    // The MSI is one message per 0->1 edge of IntEvent & IntMask. A packet that
+    // lands after the ring scan but before the acknowledge would have its RQPkt
+    // cleared here and sit in the ring until an unrelated interrupt (Hasselblad
+    // H camera, 2026-10-15: status blocks serviced 10 s late). Acknowledged
+    // first, it keeps its bit and ServiceUntilDeasserted's re-read runs another
+    // pass. busReset stays set until the reset FSM has quiesced AT (OHCI 1.1
+    // §7.2.3.2); the fault bits are acknowledged after their handling below.
+    // selfIDComplete/selfIDComplete2 are latched: left set and enabled they
+    // keep the output asserted and silence every later MSI.
+    const uint32_t faultAcks = FaultAckMask(events);
+    const uint32_t toAck = events & ~(IntEventBits::kBusReset | faultAcks);
+    // Capture and acknowledge isoch context events in the same flushed access
+    // before any async ring service; return the captured masks to the dispatcher.
+    const IsochContextEvents isochEvents = hw.AcknowledgeInterruptEvents(toAck, rawEvents);
+
     DispatchAsyncInterrupts(events);
     if ((events & IntEventBits::kBusReset) != 0U &&
         deps_.busResetStartedCallback) {
@@ -129,22 +155,9 @@ IsochContextEvents ControllerCore::HandleInterrupt(const InterruptSnapshot& snap
     }
     LogBusResetCompletionEvents(events, snapshot.timestamp);
 
-    const uint32_t faultAcks = FaultAckMask(events);
-
     if (faultAcks != 0U) {
         hw.ClearIntEvents(faultAcks);
     }
-
-    // Acknowledge everything read except busReset, which must stay set until
-    // the reset FSM has quiesced AT (OHCI 1.1 §7.2.3.2) and which OnIrq has
-    // masked. selfIDComplete/selfIDComplete2 are acknowledged here because
-    // they are already latched: left set and enabled, they kept the interrupt
-    // asserted, and an MSI controller then sends no message for anything that
-    // follows. Linux clears the same set in its handler (ohci.c:2219-2224).
-    const uint32_t toAck = events & ~(IntEventBits::kBusReset | faultAcks);
-    // Complete the global and per-context acknowledgements with one readback,
-    // before cycle policy or the dispatcher services any returned contexts.
-    const IsochContextEvents isochEvents = hw.AcknowledgeInterruptEvents(toAck, rawEvents);
 
     if ((events & IntEventBits::kCycleTooLong) != 0U) {
         HandleCycleTooLong();
@@ -235,10 +248,12 @@ void ControllerCore::HandleFaultInterrupts(uint32_t events) {
     }
 
     if ((events & IntEventBits::kPostedWriteErr) != 0U) {
-        ASFW_LOG(Controller,
-                 "❌ CRITICAL: Posted write error - DMA posted write to host memory failed!");
-        ASFW_LOG(Controller, "This indicates IOMMU mapping error or invalid DMA target address");
-        ASFW_LOG(Controller, "Common causes: Self-ID buffer DMA, Config ROM shadow update");
+        if (auto access = deps_.hardware->TryBeginAccess()) {
+            // Linux ohci.c:2121-2125 reads the fault address before acknowledging.
+            const uint32_t hi = access.Read(Register32::kPostedWriteAddressHi);
+            const uint32_t lo = access.Read(Register32::kPostedWriteAddressLo);
+            ASFW_LOG(Controller, "Posted write error: addressHi=0x%08x addressLo=0x%08x", hi, lo);
+        }
     }
 
     if ((events & IntEventBits::kCycle64Seconds) != 0U) {

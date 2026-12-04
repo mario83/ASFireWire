@@ -121,8 +121,18 @@ enum class CfgKey : uint8_t {
     Node_Capabilities = 0x0C,
     Unit_Directory = 0xD1,  // IEEE 1212 Unit_Directory (keyId=0x11 when keyType=3)
     Management_Agent_Offset = 0x54,  // SBP-2 (keyType=CSR offset, keyId=0x14)
-    Unit_Characteristics   = 0x39,  // SBP-2 (immediate in unit directory)
-    Fast_Start             = 0x3A,  // SBP-2 (leaf in unit directory)
+    // SBP-2 unit directory immediates. Key IDs as Apple's IOFireWireSBP2Target
+    // "rom keys" (kCmdSpecIDKey 0x38, kCmdSetKey 0x39, kUnitCharacteristicsKey
+    // 0x3A, kSoftwareRevKey 0x3B, kFirmwareRevKey 0x3C, kFastStartKey 0x3E).
+    // HW-confirmed 2026-11-06 on a Leaf Valeo 11: Apple's IOFireWireSBP2LUN
+    // published Command_Set=0x0104D8 / Unit_Characteristics=0x00A008 for the
+    // same unit whose 0x39 entry ASFW had decoded as unit characteristics.
+    Command_Set_Spec_Id    = 0x38,
+    Command_Set            = 0x39,
+    Unit_Characteristics   = 0x3A,
+    Command_Set_Revision   = 0x3B,
+    Firmware_Revision      = 0x3C,
+    Fast_Start             = 0x3E,
 };
 
 struct RomEntry {
@@ -151,11 +161,15 @@ struct UnitDirectory {
 };
 
 // ROM lifecycle state (matching Apple IOFireWireROMCache patterns)
+//
+// A device that reappears after a bus reset is re-entered through
+// ConfigROMStore::Insert(), which overwrites the whole entry — including this
+// field — rather than transitioning a suspended one back in place. There is
+// therefore no separate "validated" state; Suspended entries are keyed to the
+// generation that is now stale and are simply never looked up again.
 enum class ROMState : uint8_t {
     Fresh,      // Just read in current generation
-    Validated,  // Confirmed valid across bus reset (device reappeared)
-    Suspended,  // From previous generation, not yet validated (bus reset occurred)
-    Invalid     // Marked for removal (device disappeared or ROM changed)
+    Suspended,  // From previous generation (bus reset occurred)
 };
 
 // Parsed Config ROM (immutable snapshot per generation)
@@ -178,10 +192,13 @@ struct ConfigROM {
     // Raw ROM quadlets for debugging/GUI export (bounded)
     std::vector<uint32_t> rawQuadlets;
 
+    // A read after the bus info block failed or came back short, and discovery
+    // kept what it had. Such a copy is never reused after a bus reset
+    // (UnchangedROMPolicy), so the next generation reads the device in full.
+    bool readIncomplete{false};
+
     // State management (matching Apple IOFireWireFamily patterns)
     ROMState state{ROMState::Fresh};
-    Generation firstSeen{0};        // Original discovery generation
-    Generation lastValidated{0};     // Last time validated after bus reset
 };
 
 // ============================================================================
